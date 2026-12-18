@@ -346,8 +346,22 @@
         type="text"
         autocomplete="off"
         placeholder="Drop a random thought, idea, or note... (e.g. 'baking crusty sourdough loaves')"
-        class="flex-1 bg-transparent text-xs sm:text-sm text-emerald-50 placeholder-slate-400 px-2 py-2 outline-none"
+        class="flex-1 min-w-0 bg-transparent text-xs sm:text-sm text-emerald-50 placeholder-slate-400 px-2 py-2 outline-none"
       />
+      <button
+        id="addImageBtn"
+        type="button"
+        title="Add image"
+        aria-label="Add image"
+        class="flex items-center justify-center w-9 h-9 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/25 active:scale-95 transition shrink-0"
+      >
+        <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <rect x="3" y="4" width="18" height="16" rx="2.5" />
+          <circle cx="8.5" cy="9.5" r="1.5" />
+          <path d="M21 15l-4.5-4.5L6 20" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+      </button>
+      <input id="imageFileInput" type="file" accept="image/*" class="hidden" />
       <button
         type="submit"
         class="px-4 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 active:scale-[0.98] text-white text-xs sm:text-sm font-semibold shadow-lg shadow-emerald-950/60 transition shrink-0"
@@ -356,6 +370,25 @@
       </button>
     </div>
   </form>
+
+  <!-- Selected Image Toolbar -->
+  <div
+    id="imageToolbar"
+    class="hidden fixed bottom-20 sm:bottom-24 left-1/2 -translate-x-1/2 z-20 w-[calc(100vw-1.5rem)] max-w-md"
+  >
+    <div class="hud-panel rounded-2xl px-3.5 py-2.5 shadow-2xl border border-amber-400/40 flex items-center gap-3">
+      <span class="text-[11px] font-semibold uppercase tracking-wider text-amber-300/90 shrink-0">Image</span>
+      <input id="imageSizeSlider" type="range" min="70" max="700" step="2" value="240" aria-label="Image size" class="flex-1 min-w-0" />
+      <span id="imageSizeLabel" class="font-mono-code text-[11px] text-emerald-300 w-12 text-right shrink-0">240px</span>
+      <button
+        id="removeImageBtn"
+        type="button"
+        class="text-[11px] text-rose-400 hover:text-rose-300 underline underline-offset-2 shrink-0 transition"
+      >
+        Remove
+      </button>
+    </div>
+  </div>
 
   <script>
     /**
@@ -656,6 +689,11 @@
       selectedNodeId: null,
       hoveredNodeId: null,
       draggedNodeId: null,
+      images: [],
+      selectedImageId: null,
+      hoveredImageId: null,
+      draggedImageId: null,
+      imageDragOffset: { x: 0, y: 0 },
       searchQuery: '',
       ripples: [],
       camera: { x: 0, y: 0, zoom: 1 },
@@ -664,6 +702,37 @@
       pointerMoved: false,
       ambientSpores: []
     };
+
+    const imageElementCache = new Map();
+
+    function getImageElement(image) {
+      let cached = imageElementCache.get(image.id);
+      if (!cached || cached.src !== image.src) {
+        const el = new Image();
+        el.decoding = 'async';
+        el.src = image.src;
+        cached = { el, src: image.src };
+        imageElementCache.set(image.id, cached);
+      }
+      return cached.el;
+    }
+
+    function normalizeStoredImage(raw, idx) {
+      if (!raw || typeof raw.src !== 'string' || !raw.src.startsWith('data:image/')) return null;
+      const aspect = Number(raw.aspect);
+      const width = Number(raw.width);
+      const x = Number(raw.x);
+      const y = Number(raw.y);
+      return {
+        id: typeof raw.id === 'string' && raw.id ? raw.id : `img_loaded_${Date.now()}_${idx}`,
+        name: typeof raw.name === 'string' ? raw.name : 'image',
+        src: raw.src,
+        x: Number.isFinite(x) ? x : 0,
+        y: Number.isFinite(y) ? y : 0,
+        width: Number.isFinite(width) ? Math.max(70, Math.min(700, width)) : 240,
+        aspect: Number.isFinite(aspect) && aspect > 0 ? Math.max(0.05, Math.min(20, aspect)) : 1.5
+      };
+    }
 
     function parseHexColor(hex) {
       const clean = (hex || '#0b100e').replace('#', '');
@@ -752,13 +821,25 @@
           x: n.x,
           y: n.y
         }));
+        const serializableImages = state.images.map(img => ({
+          id: img.id,
+          name: img.name,
+          src: img.src,
+          x: img.x,
+          y: img.y,
+          width: img.width,
+          aspect: img.aspect
+        }));
         localStorage.setItem(STORAGE_KEY, JSON.stringify({
           nodes: serializable,
+          images: serializableImages,
           threshold: state.threshold,
           bgColor: state.bgColor
         }));
+        return true;
       } catch (err) {
         console.warn('Could not save to localStorage:', err);
+        return false;
       }
     }
 
@@ -772,6 +853,10 @@
           } else {
             applyBackgroundColor('#0B100E', false);
           }
+
+          state.images = Array.isArray(parsed.images)
+            ? parsed.images.map(normalizeStoredImage).filter(Boolean)
+            : [];
 
           if (Array.isArray(parsed.nodes) && parsed.nodes.length > 0) {
             state.threshold = typeof parsed.threshold === 'number' ? parsed.threshold : 0.20;
@@ -882,6 +967,7 @@
       });
 
       state.selectedNodeId = newNode.id;
+      setSelectedImage(null);
       openInspector(newNode);
 
       if (connectedLinks.length > 0) {
@@ -1066,6 +1152,8 @@
         ctx.fill();
       }
 
+      drawFloatingImages(isLightBg);
+
       const nodeById = new Map();
       for (const n of state.nodes) nodeById.set(n.id, n);
 
@@ -1205,6 +1293,58 @@
       ctx.restore();
     }
 
+    function drawFloatingImages(isLightBg) {
+      for (const image of state.images) {
+        const el = getImageElement(image);
+        const w = image.width;
+        const h = w / Math.max(0.05, image.aspect);
+        const left = image.x - w / 2;
+        const top = image.y - h / 2;
+        const radius = Math.max(8, Math.min(20, w * 0.05));
+        const isSelected = image.id === state.selectedImageId;
+        const isHovered = image.id === state.hoveredImageId;
+        const zoom = state.camera.zoom;
+
+        ctx.save();
+        ctx.shadowColor = isSelected
+          ? 'rgba(245, 158, 11, 0.5)'
+          : (isLightBg ? 'rgba(0, 0, 0, 0.28)' : 'rgba(0, 0, 0, 0.55)');
+        ctx.shadowBlur = isSelected ? 30 : 20;
+        ctx.shadowOffsetY = isSelected ? 0 : 8;
+        ctx.fillStyle = isLightBg ? 'rgba(255, 255, 255, 0.9)' : 'rgba(11, 16, 14, 0.88)';
+        roundRect(ctx, left, top, w, h, radius);
+        ctx.fill();
+        ctx.restore();
+
+        if (el.complete && el.naturalWidth > 0) {
+          ctx.save();
+          roundRect(ctx, left, top, w, h, radius);
+          ctx.clip();
+          ctx.drawImage(el, left, top, w, h);
+          ctx.restore();
+        }
+
+        roundRect(ctx, left, top, w, h, radius);
+        ctx.strokeStyle = isSelected
+          ? 'rgba(251, 191, 36, 0.95)'
+          : isHovered
+            ? 'rgba(110, 231, 183, 0.75)'
+            : (isLightBg ? 'rgba(6, 95, 70, 0.3)' : 'rgba(52, 211, 153, 0.3)');
+        ctx.lineWidth = (isSelected ? 2.2 : 1.2) / zoom;
+        ctx.stroke();
+
+        if (isSelected) {
+          const pad = 5 / zoom;
+          roundRect(ctx, left - pad, top - pad, w + pad * 2, h + pad * 2, radius + pad);
+          ctx.setLineDash([5 / zoom, 4 / zoom]);
+          ctx.strokeStyle = 'rgba(253, 224, 71, 0.6)';
+          ctx.lineWidth = 1.2 / zoom;
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+      }
+    }
+
     function roundRect(context, x, y, width, height, radius) {
       context.beginPath();
       context.moveTo(x + radius, y);
@@ -1242,6 +1382,26 @@
       return null;
     }
 
+    function findImageAtWorld(wx, wy) {
+      for (let i = state.images.length - 1; i >= 0; i--) {
+        const image = state.images[i];
+        const w = image.width;
+        const h = w / Math.max(0.05, image.aspect);
+        if (Math.abs(wx - image.x) <= w / 2 + 4 && Math.abs(wy - image.y) <= h / 2 + 4) {
+          return image;
+        }
+      }
+      return null;
+    }
+
+    function bringImageToFront(image) {
+      const idx = state.images.indexOf(image);
+      if (idx !== -1 && idx !== state.images.length - 1) {
+        state.images.splice(idx, 1);
+        state.images.push(image);
+      }
+    }
+
     canvas.addEventListener('pointerdown', e => {
       canvas.setPointerCapture(e.pointerId);
       state.pointerMoved = false;
@@ -1251,12 +1411,28 @@
       if (hit) {
         state.draggedNodeId = hit.id;
         state.hoveredNodeId = hit.id;
+        setSelectedImage(null);
       } else {
-        state.isPanning = true;
-        state.panStart = {
-          x: e.clientX - state.camera.x,
-          y: e.clientY - state.camera.y
-        };
+        const hitImage = findImageAtWorld(world.x, world.y);
+        if (hitImage) {
+          bringImageToFront(hitImage);
+          state.hoveredNodeId = null;
+          state.hoveredImageId = hitImage.id;
+          setSelectedImage(hitImage);
+          state.draggedImageId = hitImage.id;
+          state.imageDragOffset = {
+            x: world.x - hitImage.x,
+            y: world.y - hitImage.y
+          };
+        } else {
+          state.hoveredImageId = null;
+          setSelectedImage(null);
+          state.isPanning = true;
+          state.panStart = {
+            x: e.clientX - state.camera.x,
+            y: e.clientY - state.camera.y
+          };
+        }
       }
     });
 
@@ -1273,6 +1449,16 @@
         return;
       }
 
+      if (state.draggedImageId) {
+        state.pointerMoved = true;
+        const image = state.images.find(i => i.id === state.draggedImageId);
+        if (image) {
+          image.x = world.x - state.imageDragOffset.x;
+          image.y = world.y - state.imageDragOffset.y;
+        }
+        return;
+      }
+
       if (state.isPanning) {
         state.pointerMoved = true;
         state.camera.x = e.clientX - state.panStart.x;
@@ -1282,7 +1468,14 @@
 
       const hit = findNodeAtWorld(world.x, world.y);
       state.hoveredNodeId = hit ? hit.id : null;
-      canvas.style.cursor = hit ? 'pointer' : 'grab';
+      if (hit) {
+        state.hoveredImageId = null;
+        canvas.style.cursor = 'pointer';
+      } else {
+        const hitImage = findImageAtWorld(world.x, world.y);
+        state.hoveredImageId = hitImage ? hitImage.id : null;
+        canvas.style.cursor = hitImage ? 'move' : 'grab';
+      }
     });
 
     canvas.addEventListener('pointerup', e => {
@@ -1291,15 +1484,20 @@
           const clicked = state.nodes.find(n => n.id === state.draggedNodeId);
           if (clicked) {
             state.selectedNodeId = clicked.id;
+            setSelectedImage(null);
             openInspector(clicked);
           }
         } else {
           saveToLocalStorage();
         }
         state.draggedNodeId = null;
+      } else if (state.draggedImageId) {
+        if (state.pointerMoved) saveToLocalStorage();
+        state.draggedImageId = null;
       } else if (state.isPanning) {
         if (!state.pointerMoved) {
           state.selectedNodeId = null;
+          setSelectedImage(null);
           closeInspector();
         }
         state.isPanning = false;
@@ -1387,6 +1585,7 @@
 
           btn.addEventListener('click', () => {
             state.selectedNodeId = item.node.id;
+            setSelectedImage(null);
             openInspector(item.node);
           });
 
@@ -1420,6 +1619,154 @@
       if (!input.value.trim()) return;
       addNewIdea(input.value);
       input.value = '';
+    });
+
+    // Floating Images: upload, drag, resize, remove & persist
+    const addImageBtn = document.getElementById('addImageBtn');
+    const imageFileInput = document.getElementById('imageFileInput');
+    const imageToolbar = document.getElementById('imageToolbar');
+    const imageSizeSlider = document.getElementById('imageSizeSlider');
+    const imageSizeLabel = document.getElementById('imageSizeLabel');
+    const removeImageBtn = document.getElementById('removeImageBtn');
+
+    function updateImageToolbar() {
+      const image = state.images.find(i => i.id === state.selectedImageId) || null;
+      imageToolbar.classList.toggle('hidden', !image);
+      if (image) {
+        const rounded = Math.round(image.width);
+        imageSizeSlider.value = String(rounded);
+        imageSizeLabel.textContent = `${rounded}px`;
+      }
+    }
+
+    function setSelectedImage(image) {
+      state.selectedImageId = image ? image.id : null;
+      if (image) {
+        state.selectedNodeId = null;
+        closeInspector();
+      }
+      updateImageToolbar();
+    }
+
+    function removeSelectedImage() {
+      const id = state.selectedImageId;
+      if (!id) return;
+      state.images = state.images.filter(image => image.id !== id);
+      imageElementCache.delete(id);
+      if (state.hoveredImageId === id) state.hoveredImageId = null;
+      if (state.draggedImageId === id) state.draggedImageId = null;
+      setSelectedImage(null);
+      saveToLocalStorage();
+      showToast('Image removed from the space');
+    }
+
+    function prepareImageFile(file) {
+      return new Promise((resolve, reject) => {
+        const objectUrl = URL.createObjectURL(file);
+        const img = new Image();
+        img.onload = () => {
+          const naturalW = img.naturalWidth;
+          const naturalH = img.naturalHeight;
+          if (!naturalW || !naturalH) {
+            URL.revokeObjectURL(objectUrl);
+            reject(new Error('Image has no size'));
+            return;
+          }
+          const maxDim = 1600;
+          const scale = Math.min(1, maxDim / Math.max(naturalW, naturalH));
+          const w = Math.max(1, Math.round(naturalW * scale));
+          const h = Math.max(1, Math.round(naturalH * scale));
+          const c = document.createElement('canvas');
+          c.width = w;
+          c.height = h;
+          const cctx = c.getContext('2d');
+          cctx.drawImage(img, 0, 0, w, h);
+          let dataUrl = '';
+          try {
+            dataUrl = c.toDataURL('image/webp', 0.82);
+          } catch (_) {}
+          if (!dataUrl.startsWith('data:image/webp')) {
+            dataUrl = c.toDataURL('image/png');
+          }
+          URL.revokeObjectURL(objectUrl);
+          resolve({ dataUrl, width: naturalW, height: naturalH });
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(objectUrl);
+          reject(new Error('Could not load image'));
+        };
+        img.src = objectUrl;
+      });
+    }
+
+    async function addImageFromFile(file, dropWorld = null) {
+      if (!file || !file.type.startsWith('image/')) {
+        showToast('Choose an image file');
+        return;
+      }
+      try {
+        const prepared = await prepareImageFile(file);
+        const anchor = dropWorld || screenToWorld(viewport.width / 2, viewport.height / 2);
+        const cascade = ((state.images.length % 6) - 2.5) * 24;
+        const fit = Math.min(1, 300 / Math.max(prepared.width, prepared.height));
+        const image = {
+          id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          name: file.name || 'image',
+          src: prepared.dataUrl,
+          x: anchor.x + cascade,
+          y: anchor.y + cascade,
+          width: Math.max(90, prepared.width * fit),
+          aspect: prepared.width / prepared.height
+        };
+        state.images.push(image);
+        getImageElement(image);
+        setSelectedImage(image);
+        const saved = saveToLocalStorage();
+        showToast(
+          saved
+            ? 'Image added. Drag it anywhere in the space.'
+            : 'Image added, but browser storage is full. It will not stay after reload.'
+        );
+      } catch (err) {
+        console.warn('Could not add image:', err);
+        showToast('Could not add that image. Try another file.');
+      }
+    }
+
+    addImageBtn.addEventListener('click', () => imageFileInput.click());
+    imageFileInput.addEventListener('change', async e => {
+      const file = e.target.files && e.target.files[0];
+      e.target.value = '';
+      if (file) await addImageFromFile(file);
+    });
+
+    imageSizeSlider.addEventListener('input', e => {
+      const image = state.images.find(i => i.id === state.selectedImageId);
+      if (!image) return;
+      image.width = Number(e.target.value);
+      imageSizeLabel.textContent = `${Math.round(image.width)}px`;
+    });
+    imageSizeSlider.addEventListener('change', () => saveToLocalStorage());
+    removeImageBtn.addEventListener('click', removeSelectedImage);
+
+    window.addEventListener('dragover', e => {
+      if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')) {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'copy';
+      }
+    });
+    window.addEventListener('drop', async e => {
+      if (!e.dataTransfer || !e.dataTransfer.files || e.dataTransfer.files.length === 0) return;
+      e.preventDefault();
+      const files = Array.from(e.dataTransfer.files).filter(f => f.type.startsWith('image/'));
+      if (files.length === 0) {
+        showToast('Drop an image file to place it in the space');
+        return;
+      }
+      const dropWorld = screenToWorld(e.clientX, e.clientY);
+      for (const file of files) {
+        await addImageFromFile(file, dropWorld);
+      }
     });
 
     // Root Sensitivity Slider
@@ -1482,8 +1829,16 @@
     });
 
     document.addEventListener('keydown', e => {
-      if (e.key === 'Escape' && !settingsDropdown.classList.contains('hidden')) {
-        setSettingsOpen(false);
+      if (e.key === 'Escape') {
+        if (!settingsDropdown.classList.contains('hidden')) setSettingsOpen(false);
+        if (state.selectedImageId) setSelectedImage(null);
+        return;
+      }
+      const activeTag = document.activeElement && document.activeElement.tagName;
+      const isTyping = activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT';
+      if ((e.key === 'Delete' || e.key === 'Backspace') && state.selectedImageId && !isTyping) {
+        e.preventDefault();
+        removeSelectedImage();
       }
     });
 
